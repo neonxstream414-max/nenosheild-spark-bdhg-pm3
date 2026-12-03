@@ -290,6 +290,8 @@ def main():
                 "-hls_flags", "single_file",
                 "-vf", f"scale=-2:{h}",
                 "-c:v", "libx264",
+                "-pix_fmt", "yuv420p",
+                "-level:v", "4.1",
                 "-preset", "ultrafast",
                 "-threads", "0",
                 "-b:v", f"{br}k",
