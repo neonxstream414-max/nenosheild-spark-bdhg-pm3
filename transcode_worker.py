@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """
 MHBD Cloud Transcoder Worker - Runs inside GitHub Actions Runner.
-Directly downloads source from Google Drive, transcodes 720p/480p with ultrafast,
-sends live progress callbacks to VPS, and uploads encoded streams directly to Drive.
+Uses MHBCloud Resolver (R2 / CFWorker / GPMC) first to avoid Google Drive download quota,
+with automatic authenticated Google Drive fallback, transcodes 720p/480p with ultrafast,
+and uploads encoded fMP4 HLS streams cleanly to Drive.
 """
 import os
 import sys
@@ -12,6 +13,7 @@ import re
 import math
 import subprocess
 import requests
+
 
 def send_callback(callback_url, secret, payload):
     if not callback_url:
@@ -27,6 +29,7 @@ def send_callback(callback_url, secret, payload):
     except Exception as e:
         print(f"[Callback Warning] Failed to send callback: {e}")
 
+
 def refresh_drive_token(client_id, client_secret, refresh_token):
     r = requests.post("https://oauth2.googleapis.com/token", data={
         "client_id": client_id,
@@ -37,24 +40,109 @@ def refresh_drive_token(client_id, client_secret, refresh_token):
     r.raise_for_status()
     return r.json()["access_token"]
 
+
 def download_file(url, target_path, headers=None):
-    with requests.get(url, headers=headers, stream=True, timeout=60) as r:
+    with requests.get(url, headers=headers, stream=True, timeout=60, allow_redirects=True) as r:
         r.raise_for_status()
-        total_size = int(r.headers.get('content-length', 0))
+        ct = (r.headers.get("content-type") or "").lower()
+        if "text/html" in ct or "application/json" in ct or "application/xhtml" in ct:
+            raise RuntimeError(f"Non-media Content-Type received: {ct}")
+        total_size = int(r.headers.get("content-length") or 0)
         downloaded = 0
         t0 = time.time()
         last_log = t0
-        with open(target_path, 'wb') as f:
+        first_chunk_checked = False
+        with open(target_path, "wb") as f:
             for chunk in r.iter_content(chunk_size=4 * 1024 * 1024):
                 if chunk:
+                    if not first_chunk_checked:
+                        head = chunk[:256].lstrip().lower()
+                        if head.startswith((b"<!doctype", b"<html", b"{")):
+                            raise RuntimeError("Downloaded payload looks like HTML/JSON error page, not video")
+                        first_chunk_checked = True
                     f.write(chunk)
                     downloaded += len(chunk)
                     now = time.time()
                     if now - last_log > 3:
                         pct = (downloaded / total_size * 100) if total_size > 0 else 0
-                        speed = (downloaded / (now - t0)) / (1024 * 1024)
+                        speed = (downloaded / max(now - t0, 0.1)) / (1024 * 1024)
                         print(f"   Downloading: {downloaded / (1024*1024):.1f} MB / {total_size / (1024*1024):.1f} MB ({pct:.1f}%) @ {speed:.1f} MB/s")
                         last_log = now
+        if downloaded < 512 * 1024:
+            raise RuntimeError(f"Downloaded file too small ({downloaded} bytes)")
+        if total_size > 0 and downloaded < int(total_size * 0.995):
+            raise RuntimeError(f"Incomplete download: {downloaded}/{total_size} bytes")
+
+
+def resolve_mhb_candidates(mhb_backup_id, primary_resolver, api_key):
+    candidates = []
+    endpoints = []
+    for base in (primary_resolver, "https://new.driveshare.top/api/v1/resolve", "https://mhbcloud.xyz/api/v1/resolve"):
+        if base and base.strip() and base.strip() not in endpoints:
+            endpoints.append(base.strip())
+
+    for base in endpoints:
+        try:
+            r = requests.get(
+                base,
+                params={"api_key": api_key, "url": mhb_backup_id},
+                timeout=12
+            )
+            if not r.ok:
+                print(f"[MHBCloud] Resolver {base} returned HTTP {r.status_code}")
+                continue
+            data = r.json()
+            if not isinstance(data, dict):
+                continue
+            links = data.get("links") or {}
+            r2 = data.get("r2")
+            r2_ready = not (isinstance(r2, dict) and r2.get("ready") is False)
+            r2_url = (links.get("r2_link") or links.get("r2") or (r2.get("url") if isinstance(r2, dict) else "") or "") if r2_ready else ""
+            for label, u in (
+                ("mhbcloud:r2", r2_url),
+                ("mhbcloud:cfworker", links.get("cfworker_link")),
+                ("mhbcloud:gpmc", links.get("gpmc_link")),
+            ):
+                if isinstance(u, str) and u.strip().startswith(("http://", "https://")):
+                    u = u.strip()
+                    if all(existing_u != u for _, existing_u in candidates):
+                        candidates.append((label, u))
+            if candidates:
+                print(f"[MHBCloud] Resolved {len(candidates)} candidate mirror(s) via {base}")
+                break
+        except Exception as e:
+            print(f"[MHBCloud] Resolver error ({base}): {e}")
+    return candidates
+
+
+def probe_video_input(path):
+    probe_cmd = [
+        "ffprobe", "-v", "quiet", "-print_format", "json",
+        "-show_streams", "-show_format", path
+    ]
+    probe_res = subprocess.run(probe_cmd, capture_output=True, text=True, check=True, timeout=60)
+    probe_data = json.loads(probe_res.stdout)
+
+    video_stream = None
+    for st in probe_data.get("streams", []):
+        if st.get("codec_type") != "video":
+            continue
+        disp = st.get("disposition") or {}
+        cname = (st.get("codec_name") or "").lower()
+        if disp.get("attached_pic") == 1 or cname in ("mjpeg", "png", "bmp", "webp"):
+            continue
+        video_stream = st
+        break
+
+    if not video_stream:
+        raise RuntimeError("No valid main video stream found in downloaded file")
+
+    duration_sec = float(probe_data.get("format", {}).get("duration") or 0)
+    if duration_sec <= 0 and video_stream.get("duration"):
+        duration_sec = float(video_stream.get("duration"))
+    total_duration = max(duration_sec, 1.0)
+    return video_stream, total_duration
+
 
 def get_drive_offset(upload_url, file_size):
     """Query Google Drive to find out how many bytes were safely received."""
@@ -77,6 +165,7 @@ def get_drive_offset(upload_url, file_size):
             print(f"      [Status Query Attempt {attempt+1}] Error querying upload status: {e}")
             time.sleep(2 * (attempt + 1))
     return 0, None
+
 
 def upload_to_drive(file_path, folder_id, access_token, mime_type="application/octet-stream"):
     file_name = os.path.basename(file_path)
@@ -165,8 +254,13 @@ def upload_to_drive(file_path, folder_id, access_token, mime_type="application/o
                             chunk_success = True
                             break
                     else:
-                        print(f"   [Drive Upload] Unexpected HTTP {r.status_code}: {r.text[:200]}")
+                        err_b = (r.text or "").replace("\n", " ").strip()[:240]
+                        if r.status_code == 403 and ("userRateLimitExceeded" in err_b or "storageQuotaExceeded" in err_b or "dailyLimitExceeded" in err_b):
+                            raise RuntimeError(f"Drive upload quota error HTTP 403: {err_b}")
+                        print(f"   [Drive Upload] Unexpected HTTP {r.status_code}: {err_b}")
                         time.sleep(3)
+                except RuntimeError:
+                    raise
                 except Exception as err:
                     print(f"   [Drive Upload] Network/SSL error at byte {offset} ({err}), retry {retry+1}/7...")
                     time.sleep(3 * (retry + 1))
@@ -189,6 +283,7 @@ def upload_to_drive(file_path, folder_id, access_token, mime_type="application/o
                 raise RuntimeError(f"Upload failed for {file_name} at byte offset {offset} after multiple retries")
 
     raise RuntimeError(f"Upload loop exited without completion for {file_name}")
+
 
 def main():
     raw_payload = os.environ.get("EVENT_PAYLOAD", "{}")
@@ -229,7 +324,6 @@ def main():
     print(f"Worker: {worker_name} ({worker_repo})")
     print(f"Target resolutions: {targets}")
 
-    # Notify progress: starting download
     send_callback(callback_url, secret, {
         "videoId": video_id,
         "workerId": worker_id,
@@ -243,40 +337,68 @@ def main():
 
     work_dir = os.path.join(os.getcwd(), "work")
     os.makedirs(work_dir, exist_ok=True)
-    input_path = os.path.join(work_dir, "input.mp4")
+    input_path = os.path.join(work_dir, "input_source.bin")
 
     try:
         access_token = refresh_drive_token(client_id, client_secret, refresh_token) if refresh_token else None
 
-        # 1. Download source from Google Drive
+        # 1. Build ordered download attempts: MHBCloud Resolver first (zero GDrive download quota), then GDrive API fallback
+        mhb_backup_id = (payload.get("mhb_backup_id") or "").strip()
+        mhb_resolver_url = (payload.get("mhb_resolver_url") or "https://new.driveshare.top/api/v1/resolve").strip()
+        mhb_api_key = (payload.get("mhb_api_key") or "api001_409ab1cf0b0b3894ce46b15c96b20e8c").strip()
+        resolved_source_url = (payload.get("resolved_source_url") or "").strip()
+        src_url = (payload.get("source_url") or payload.get("sourceUrl") or "").strip()
         gdrive_file_id = payload.get("gdrive_file_id") or payload.get("gdriveFileId")
-        if gdrive_file_id and access_token:
-            print(f"Fetching source from Google Drive (fileId: {gdrive_file_id})...")
-            dl_url = f"https://www.googleapis.com/drive/v3/files/{gdrive_file_id}?alt=media"
-            headers = {"Authorization": f"Bearer {access_token}"}
-            download_file(dl_url, input_path, headers=headers)
-        elif payload.get("source_url") or payload.get("sourceUrl"):
-            src_url = payload.get("source_url") or payload.get("sourceUrl")
-            print(f"Fetching source from direct URL...")
-            download_file(src_url, input_path)
-        else:
-            raise RuntimeError("No valid source file ID or URL provided!")
 
-        # Probe video duration & resolution
-        probe_cmd = [
-            "ffprobe", "-v", "quiet", "-print_format", "json",
-            "-show_streams", "-show_format", input_path
-        ]
-        probe_res = subprocess.run(probe_cmd, capture_output=True, text=True, check=True)
-        probe_data = json.loads(probe_res.stdout)
-        duration_sec = float(probe_data.get("format", {}).get("duration", 0))
-        if duration_sec <= 0:
-            for st in probe_data.get("streams", []):
-                if st.get("codec_type") == "video" and st.get("duration"):
-                    duration_sec = float(st.get("duration"))
-                    break
-        total_duration = max(duration_sec, 1.0)
-        print(f"Source probed: duration={total_duration:.1f}s")
+        attempts = []
+        if mhb_backup_id:
+            for label, u in resolve_mhb_candidates(mhb_backup_id, mhb_resolver_url, mhb_api_key):
+                attempts.append((label, u, None))
+
+        if resolved_source_url and all(existing[1] != resolved_source_url for existing in attempts):
+            attempts.append(("payload:resolved_url", resolved_source_url, None))
+
+        if src_url and ("drive.google.com" not in src_url.lower()) and all(existing[1] != src_url for existing in attempts):
+            attempts.append(("payload:source_url", src_url, None))
+
+        if gdrive_file_id and access_token:
+            attempts.append((
+                f"gdrive:fallback({gdrive_file_id})",
+                f"https://www.googleapis.com/drive/v3/files/{gdrive_file_id}?alt=media",
+                {"Authorization": f"Bearer {access_token}"}
+            ))
+
+        if not attempts:
+            raise RuntimeError("No valid MHBCloud link or Google Drive source file ID provided!")
+
+        video_stream = None
+        total_duration = 1.0
+        last_dl_err = None
+        downloaded_via = None
+
+        for label, url, req_headers in attempts:
+            try:
+                if os.path.exists(input_path):
+                    os.remove(input_path)
+                print(f"Fetching source via [{label}]...")
+                download_file(url, input_path, headers=req_headers)
+                video_stream, total_duration = probe_video_input(input_path)
+                downloaded_via = label
+                break
+            except Exception as dl_err:
+                last_dl_err = dl_err
+                print(f"[Source Attempt Failed] {label}: {dl_err}")
+                if os.path.exists(input_path):
+                    try:
+                        os.remove(input_path)
+                    except OSError:
+                        pass
+
+        if not downloaded_via or video_stream is None:
+            raise RuntimeError(f"All source download attempts failed. Last error: {last_dl_err}")
+
+        v_stream_idx = int(video_stream.get("index") or 0)
+        print(f"Source probed ({downloaded_via}): stream=0:{v_stream_idx}, duration={total_duration:.1f}s")
 
         # 2. Transcode each target quality
         stream_dir = os.path.join(work_dir, "stream")
@@ -299,7 +421,8 @@ def main():
                 "ffmpeg", "-y", "-err_detect", "ignore_err",
                 "-fflags", "+genpts+discardcorrupt",
                 "-i", input_path,
-                "-map", "0:v:0", "-an",
+                "-map", f"0:{v_stream_idx}", "-an",
+                "-avoid_negative_ts", "make_zero",
                 "-hls_time", "6",
                 "-hls_playlist_type", "vod",
                 "-hls_segment_type", "fmp4",
@@ -365,17 +488,15 @@ def main():
             if not os.path.exists(out_m3u8) or not os.path.exists(out_m4s):
                 raise RuntimeError(f"Output files missing for {quality}")
 
-            print(f"   {quality} transcode finished! Uploading to Google Drive...")
+            print(f"   {quality} transcode finished! Uploading to Google Drive account #{up_drive_account_id}...")
 
-            # Re-fresh token if needed
-            if refresh_token:
-                access_token = refresh_drive_token(client_id, client_secret, refresh_token)
+            up_access_token = access_token
+            if up_refresh_token:
+                up_access_token = refresh_drive_token(up_client_id, up_client_secret, up_refresh_token)
 
-            # Upload m3u8 and m4s
-            m3u8_id, m3u8_sz = upload_to_drive(out_m3u8, folder_id, access_token, mime_type="application/vnd.apple.mpegurl")
-            m4s_id, m4s_sz = upload_to_drive(out_m4s, folder_id, access_token, mime_type="video/iso.segment")
+            m3u8_id, m3u8_sz = upload_to_drive(out_m3u8, up_folder_id, up_access_token, mime_type="application/vnd.apple.mpegurl")
+            m4s_id, m4s_sz = upload_to_drive(out_m4s, up_folder_id, up_access_token, mime_type="video/iso.segment")
 
-            # Report completion for this quality to VPS
             send_callback(callback_url, secret, {
                 "videoId": video_id,
                 "workerId": worker_id,
@@ -385,20 +506,20 @@ def main():
                 "action": "complete",
                 "copies": [
                     {
-                        "driveAccountId": drive_account_id,
+                        "driveAccountId": up_drive_account_id,
                         "gdriveFileId": m3u8_id,
                         "fileSize": m3u8_sz,
                         "note": f"video_{quality}.m3u8"
                     },
                     {
-                        "driveAccountId": drive_account_id,
+                        "driveAccountId": up_drive_account_id,
                         "gdriveFileId": m4s_id,
                         "fileSize": m4s_sz,
                         "note": f"video_{quality}.m4s"
                     }
                 ]
             })
-            print(f"=== Quality {quality} successfully transcoded & registered! ===")
+            print(f"=== Quality {quality} successfully transcoded (source: {downloaded_via}) & registered! ===")
 
     except Exception as e:
         err_msg = str(e)
@@ -414,6 +535,7 @@ def main():
             "errorMessage": err_msg[:1000]
         })
         sys.exit(1)
+
 
 if __name__ == "__main__":
     main()
