@@ -95,6 +95,7 @@ def upload_to_drive(file_path, folder_id, access_token, mime_type="application/o
     }
 
     upload_url = None
+    last_init_err = ""
     for init_try in range(5):
         try:
             init_res = requests.post(
@@ -103,16 +104,24 @@ def upload_to_drive(file_path, folder_id, access_token, mime_type="application/o
                 json=meta,
                 timeout=45
             )
-            init_res.raise_for_status()
+            if not init_res.ok:
+                err_body = (init_res.text or "").replace("\n", " ").strip()[:280]
+                last_init_err = f"HTTP {init_res.status_code}: {err_body}"
+                if init_res.status_code == 403 and ("userRateLimitExceeded" in err_body or "storageQuotaExceeded" in err_body or "dailyLimitExceeded" in err_body):
+                    raise RuntimeError(f"Drive upload quota error {last_init_err}")
+                init_res.raise_for_status()
             upload_url = init_res.headers.get("Location")
             if upload_url:
                 break
+        except RuntimeError:
+            raise
         except Exception as e:
+            last_init_err = str(e)
             print(f"[Drive Upload] Init try {init_try+1} failed: {e}. Retrying in 3s...")
             time.sleep(3)
 
     if not upload_url:
-        raise RuntimeError(f"Could not initiate Google Drive resumable upload session for {file_name}")
+        raise RuntimeError(f"Could not initiate Google Drive resumable upload session for {file_name}: {last_init_err}")
 
     chunk_size = 32 * 1024 * 1024
     with open(file_path, "rb") as f:
@@ -204,6 +213,13 @@ def main():
     refresh_token = drive_config.get("refresh_token")
     folder_id = drive_config.get("folder_id")
     drive_account_id = drive_config.get("drive_account_id")
+
+    up_cfg = payload.get("upload_drive_config") or {}
+    up_client_id = up_cfg.get("client_id") or client_id
+    up_client_secret = up_cfg.get("client_secret") or client_secret
+    up_refresh_token = up_cfg.get("refresh_token") or refresh_token
+    up_folder_id = up_cfg.get("folder_id") if up_cfg.get("refresh_token") else folder_id
+    up_drive_account_id = up_cfg.get("drive_account_id") or drive_account_id
 
     if not video_id:
         print("Missing video_id!")
@@ -394,6 +410,7 @@ def main():
             "workerRepo": worker_repo,
             "quality": targets[0] if targets else "720p",
             "action": "fail",
+            "driveAccountId": up_drive_account_id,
             "errorMessage": err_msg[:1000]
         })
         sys.exit(1)
