@@ -144,6 +144,25 @@ def probe_video_input(path):
     return video_stream, total_duration
 
 
+def resolve_parent_folder(file_id, token):
+    if not file_id or not token:
+        return None
+    try:
+        r = requests.get(
+            f"https://www.googleapis.com/drive/v3/files/{file_id}",
+            params={"fields": "parents", "supportsAllDrives": "true"},
+            headers={"Authorization": f"Bearer {token}"},
+            timeout=15
+        )
+        if r.ok:
+            parents = r.json().get("parents") or []
+            if parents:
+                return str(parents[0])
+    except Exception as e:
+        print(f"[Drive Folder Lookup Warning] {e}")
+    return None
+
+
 def get_drive_offset(upload_url, file_size):
     """Query Google Drive to find out how many bytes were safely received."""
     for attempt in range(5):
@@ -307,6 +326,7 @@ def main():
     client_secret = drive_config.get("client_secret")
     refresh_token = drive_config.get("refresh_token")
     folder_id = drive_config.get("folder_id")
+    master_file_id = drive_config.get("master_file_id") or payload.get("gdrive_file_id") or payload.get("gdriveFileId")
     drive_account_id = drive_config.get("drive_account_id")
 
     up_cfg = payload.get("upload_drive_config") or {}
@@ -493,6 +513,12 @@ def main():
             up_access_token = access_token
             if up_refresh_token:
                 up_access_token = refresh_drive_token(up_client_id, up_client_secret, up_refresh_token)
+
+            if (not up_folder_id) and (up_drive_account_id == drive_account_id) and master_file_id and up_access_token:
+                resolved_pf = resolve_parent_folder(master_file_id, up_access_token)
+                if resolved_pf:
+                    up_folder_id = resolved_pf
+                    print(f"   [Drive Upload] Resolved movie subfolder ID from master file: {up_folder_id}")
 
             m3u8_id, m3u8_sz = upload_to_drive(out_m3u8, up_folder_id, up_access_token, mime_type="application/vnd.apple.mpegurl")
             m4s_id, m4s_sz = upload_to_drive(out_m4s, up_folder_id, up_access_token, mime_type="video/iso.segment")
